@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/krish/modelgate/internal/auth"
 	"github.com/krish/modelgate/internal/providers"
 )
 
@@ -16,24 +18,36 @@ const maxRequestBodyBytes = 1 << 20 // 1 MB
 
 // Handler serves the OpenAI-compatible ModelGate HTTP API.
 type Handler struct {
-	provider providers.Provider
-	logger   *slog.Logger
+	providers map[string]providers.Provider
+	authStore auth.KeyStore
+	logger    *slog.Logger
 }
 
 // NewHandler creates a new gateway HTTP handler.
-func NewHandler(provider providers.Provider, logger *slog.Logger) *Handler {
+// If authStore is non-nil, /v1/* endpoints require a valid ModelGate Bearer key.
+func NewHandler(providersMap map[string]providers.Provider, authStore auth.KeyStore, logger *slog.Logger) *Handler {
 	return &Handler{
-		provider: provider,
-		logger:   logger,
+		providers: providersMap,
+		authStore: authStore,
+		logger:    logger,
 	}
 }
 
-// Routes registers all HTTP routes and wraps them with request ID and logging middleware.
+// Routes registers all HTTP routes and wraps protected endpoints with auth, request ID, and logging middleware.
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
-	mux.HandleFunc("GET /v1/models", h.handleModels)
-	mux.HandleFunc("POST /v1/chat/completions", h.handleChatCompletions)
+
+	v1Mux := http.NewServeMux()
+	v1Mux.HandleFunc("GET /v1/models", h.handleModels)
+	v1Mux.HandleFunc("POST /v1/chat/completions", h.handleChatCompletions)
+
+	var v1Handler http.Handler = v1Mux
+	if h.authStore != nil {
+		v1Handler = auth.Middleware(h.authStore, 5*time.Second)(v1Mux)
+	}
+	mux.Handle("/v1/", v1Handler)
+
 	return h.withMiddleware(mux)
 }
 
@@ -60,35 +74,57 @@ func (h *Handler) withMiddleware(next http.Handler) http.Handler {
 }
 
 func (h *Handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	status := "ok"
-	providerStatus := "up"
-	httpCode := http.StatusOK
+	providerStatuses := make(map[string]string, len(h.providers))
+	anyUp := false
+	for name, p := range h.providers {
+		if err := p.Health(r.Context()); err != nil {
+			providerStatuses[name] = "down"
+		} else {
+			providerStatuses[name] = "up"
+			anyUp = true
+		}
+	}
 
-	if err := h.provider.Health(r.Context()); err != nil {
+	status := "ok"
+	httpCode := http.StatusOK
+	if len(h.providers) > 0 && !anyUp {
 		status = "degraded"
-		providerStatus = "down"
 		httpCode = http.StatusServiceUnavailable
 	}
 
 	writeJSON(w, httpCode, map[string]any{
-		"status": status,
-		"providers": map[string]string{
-			h.provider.Name(): providerStatus,
-		},
+		"status":    status,
+		"providers": providerStatuses,
 	})
 }
 
 func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
+	models := []map[string]any{
+		{"id": "gpt-4o", "object": "model", "owned_by": "openai"},
+		{"id": "gpt-4o-mini", "object": "model", "owned_by": "openai"},
+		{"id": "gemini-2.5-flash", "object": "model", "owned_by": "gemini"},
+		{"id": "gemini-2.5-pro", "object": "model", "owned_by": "gemini"},
+		{"id": "llama3.2", "object": "model", "owned_by": "ollama"},
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data": []map[string]any{
-			{
-				"id":       "llama3.2",
-				"object":   "model",
-				"owned_by": h.provider.Name(),
-			},
-		},
+		"data":   models,
 	})
+}
+
+func (h *Handler) selectProvider(model string) (providers.Provider, bool) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	var target string
+	switch {
+	case strings.HasPrefix(m, "gpt-"), strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
+		target = "openai"
+	case strings.HasPrefix(m, "gemini-"):
+		target = "gemini"
+	default:
+		target = "ollama"
+	}
+	p, ok := h.providers[target]
+	return p, ok
 }
 
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -104,17 +140,30 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	w.Header().Set("X-ModelGate-Provider", h.provider.Name())
-	w.Header().Set("X-ModelGate-Cache", "MISS")
+	if key, ok := auth.FromContext(r.Context()); ok && req.Model != "" {
+		if !key.IsModelAllowed(req.Model) {
+			writeError(w, http.StatusForbidden, "model_not_allowed", fmt.Sprintf("Model %q is not allowed for this API key", req.Model))
+			return
+		}
+	}
 
-	if req.Stream {
-		h.handleStream(w, r, &req)
+	provider, ok := h.selectProvider(req.Model)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("No provider configured for model %q", req.Model))
 		return
 	}
 
-	resp, err := h.provider.Chat(r.Context(), &req)
+	w.Header().Set("X-ModelGate-Provider", provider.Name())
+	w.Header().Set("X-ModelGate-Cache", "MISS")
+
+	if req.Stream {
+		h.handleStream(w, r, provider, &req)
+		return
+	}
+
+	resp, err := provider.Chat(r.Context(), &req)
 	if err != nil {
-		h.logger.Error("provider_chat_failed", "provider", h.provider.Name(), "error", err)
+		h.logger.Error("provider_chat_failed", "provider", provider.Name(), "error", err)
 		writeError(w, http.StatusBadGateway, "provider_error", err.Error())
 		return
 	}
@@ -122,16 +171,16 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *providers.ChatRequest) {
+func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, provider providers.Provider, req *providers.ChatRequest) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "server_error", "Streaming is not supported by this connection")
 		return
 	}
 
-	chunks, err := h.provider.ChatStream(r.Context(), req)
+	chunks, err := provider.ChatStream(r.Context(), req)
 	if err != nil {
-		h.logger.Error("provider_stream_failed", "provider", h.provider.Name(), "error", err)
+		h.logger.Error("provider_stream_failed", "provider", provider.Name(), "error", err)
 		writeError(w, http.StatusBadGateway, "provider_error", err.Error())
 		return
 	}
@@ -144,7 +193,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *prov
 
 	for chunk := range chunks {
 		if chunk.Err != nil {
-			h.logger.Error("stream_chunk_error", "provider", h.provider.Name(), "error", chunk.Err)
+			h.logger.Error("stream_chunk_error", "provider", provider.Name(), "error", chunk.Err)
 			return
 		}
 		if chunk.Done {
