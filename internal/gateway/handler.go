@@ -1,35 +1,64 @@
 package gateway
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/krish/modelgate/internal/auth"
+	"github.com/krish/modelgate/internal/budget"
+	"github.com/krish/modelgate/internal/cache"
+	"github.com/krish/modelgate/internal/pricing"
 	"github.com/krish/modelgate/internal/providers"
+	"github.com/krish/modelgate/internal/ratelimit"
 )
 
-const maxRequestBodyBytes = 1 << 20 // 1 MB
+const (
+	maxRequestBodyBytes = 1 << 20 // 1 MB
+	defaultCacheTTL     = 10 * time.Minute
+)
+
+// Options configures optional gateway middleware and services.
+type Options struct {
+	AuthStore  auth.KeyStore
+	Limiter    ratelimit.Limiter
+	Budgets    budget.Tracker
+	ExactCache cache.ExactCache
+	Pricing    *pricing.Calculator
+}
 
 // Handler serves the OpenAI-compatible ModelGate HTTP API.
 type Handler struct {
-	providers map[string]providers.Provider
-	authStore auth.KeyStore
-	logger    *slog.Logger
+	providers  map[string]providers.Provider
+	authStore  auth.KeyStore
+	limiter    ratelimit.Limiter
+	budgets    budget.Tracker
+	exactCache cache.ExactCache
+	pricing    *pricing.Calculator
+	logger     *slog.Logger
 }
 
 // NewHandler creates a new gateway HTTP handler.
-// If authStore is non-nil, /v1/* endpoints require a valid ModelGate Bearer key.
-func NewHandler(providersMap map[string]providers.Provider, authStore auth.KeyStore, logger *slog.Logger) *Handler {
+func NewHandler(providersMap map[string]providers.Provider, opts Options, logger *slog.Logger) *Handler {
+	calc := opts.Pricing
+	if calc == nil {
+		calc = pricing.NewCalculator()
+	}
 	return &Handler{
-		providers: providersMap,
-		authStore: authStore,
-		logger:    logger,
+		providers:  providersMap,
+		authStore:  opts.AuthStore,
+		limiter:    opts.Limiter,
+		budgets:    opts.Budgets,
+		exactCache: opts.ExactCache,
+		pricing:    calc,
+		logger:     logger,
 	}
 }
 
@@ -40,6 +69,7 @@ func (h *Handler) Routes() http.Handler {
 
 	v1Mux := http.NewServeMux()
 	v1Mux.HandleFunc("GET /v1/models", h.handleModels)
+	v1Mux.HandleFunc("GET /v1/usage", h.handleUsage)
 	v1Mux.HandleFunc("POST /v1/chat/completions", h.handleChatCompletions)
 
 	var v1Handler http.Handler = v1Mux
@@ -112,6 +142,48 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
+	key, ok := auth.FromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "API key required")
+		return
+	}
+
+	usedRPM := 0
+	if h.limiter != nil {
+		if u, err := h.limiter.CurrentUsage(r.Context(), key.ID, key.RateLimitRPM); err == nil {
+			usedRPM = u
+		}
+	}
+
+	var bStatus budget.Status
+	if h.budgets != nil {
+		if s, err := h.budgets.CheckBudget(r.Context(), key.ID, key.DailyBudgetUSD, key.MonthlyBudgetUSD); err == nil {
+			bStatus = s
+		}
+	} else {
+		now := time.Now().UTC()
+		bStatus = budget.Status{
+			DailyBudgetUSD:    key.DailyBudgetUSD,
+			RemainingTodayUSD: key.DailyBudgetUSD,
+			MonthlyBudgetUSD:  key.MonthlyBudgetUSD,
+			ResetsAt:          time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC),
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"key_name":              key.Name,
+		"requests_this_minute":  usedRPM,
+		"rate_limit_per_minute": key.RateLimitRPM,
+		"spent_today_usd":       bStatus.SpentTodayUSD,
+		"daily_budget_usd":      key.DailyBudgetUSD,
+		"remaining_today_usd":   bStatus.RemainingTodayUSD,
+		"spent_this_month_usd":  bStatus.SpentMonthUSD,
+		"monthly_budget_usd":    key.MonthlyBudgetUSD,
+		"resets_at":             bStatus.ResetsAt.Format(time.RFC3339),
+	})
+}
+
 func (h *Handler) selectProvider(model string) (providers.Provider, bool) {
 	m := strings.ToLower(strings.TrimSpace(model))
 	var target string
@@ -140,10 +212,50 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if key, ok := auth.FromContext(r.Context()); ok && req.Model != "" {
-		if !key.IsModelAllowed(req.Model) {
-			writeError(w, http.StatusForbidden, "model_not_allowed", fmt.Sprintf("Model %q is not allowed for this API key", req.Model))
+	key, hasKey := auth.FromContext(r.Context())
+	if hasKey && req.Model != "" && !key.IsModelAllowed(req.Model) {
+		writeError(w, http.StatusForbidden, "model_not_allowed", fmt.Sprintf("Model %q is not allowed for this API key", req.Model))
+		return
+	}
+
+	if hasKey && h.limiter != nil {
+		res, err := h.limiter.Allow(r.Context(), key.ID, key.RateLimitRPM)
+		if err != nil {
+			h.logger.Error("rate_limit_check_failed", "error", err)
+		} else if !res.Allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(res.RetryAfterSeconds))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "Rate limit exceeded; please retry later")
 			return
+		}
+	}
+
+	if hasKey && h.budgets != nil {
+		bStatus, err := h.budgets.CheckBudget(r.Context(), key.ID, key.DailyBudgetUSD, key.MonthlyBudgetUSD)
+		if err != nil {
+			h.logger.Error("budget_check_failed", "error", err)
+		} else if !bStatus.Allowed {
+			writeError(w, http.StatusPaymentRequired, "budget_exceeded", "Daily or monthly budget cap reached")
+			return
+		}
+	}
+
+	projectID := auth.DefaultProjectID
+	if hasKey && key.ProjectID != "" {
+		projectID = key.ProjectID
+	}
+
+	var cacheKey string
+	if h.exactCache != nil && cache.IsCacheable(&req) {
+		var err error
+		cacheKey, err = cache.BuildExactKey(projectID, &req)
+		if err == nil {
+			if cached, hit, getErr := h.exactCache.Get(r.Context(), cacheKey); getErr == nil && hit {
+				w.Header().Set("X-ModelGate-Provider", "cache")
+				w.Header().Set("X-ModelGate-Cache", "HIT")
+				w.Header().Set("X-ModelGate-Cost", "0.000000")
+				writeJSON(w, http.StatusOK, cached)
+				return
+			}
 		}
 	}
 
@@ -157,7 +269,7 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("X-ModelGate-Cache", "MISS")
 
 	if req.Stream {
-		h.handleStream(w, r, provider, &req)
+		h.handleStream(w, r, provider, &req, key)
 		return
 	}
 
@@ -168,10 +280,32 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	var costUSD float64
+	if resp.Usage != nil {
+		modelName := resp.Model
+		if modelName == "" {
+			modelName = req.Model
+		}
+		costUSD = h.pricing.Calculate(modelName, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+	}
+	w.Header().Set("X-ModelGate-Cost", fmt.Sprintf("%.6f", costUSD))
+
+	if hasKey && h.budgets != nil && costUSD > 0 {
+		if err := h.budgets.RecordSpend(r.Context(), key.ID, costUSD); err != nil {
+			h.logger.Error("budget_record_failed", "error", err)
+		}
+	}
+
+	if h.exactCache != nil && cacheKey != "" {
+		if err := h.exactCache.Set(r.Context(), cacheKey, resp, defaultCacheTTL); err != nil {
+			h.logger.Error("cache_set_failed", "error", err)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, provider providers.Provider, req *providers.ChatRequest) {
+func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, provider providers.Provider, req *providers.ChatRequest, key *auth.APIKey) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "server_error", "Streaming is not supported by this connection")
@@ -191,6 +325,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, provider 
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	var finalUsage *providers.Usage
 	for chunk := range chunks {
 		if chunk.Err != nil {
 			h.logger.Error("stream_chunk_error", "provider", provider.Name(), "error", chunk.Err)
@@ -199,11 +334,28 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, provider 
 		if chunk.Done {
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			flusher.Flush()
-			return
+			break
 		}
 		if len(chunk.Data) > 0 {
+			var probe struct {
+				Usage *providers.Usage `json:"usage"`
+			}
+			if json.Unmarshal(chunk.Data, &probe) == nil && probe.Usage != nil {
+				finalUsage = probe.Usage
+			}
 			fmt.Fprintf(w, "data: %s\n\n", chunk.Data)
 			flusher.Flush()
+		}
+	}
+
+	if key != nil && h.budgets != nil && finalUsage != nil {
+		costUSD := h.pricing.Calculate(req.Model, finalUsage.PromptTokens, finalUsage.CompletionTokens)
+		if costUSD > 0 {
+			recCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if err := h.budgets.RecordSpend(recCtx, key.ID, costUSD); err != nil {
+				h.logger.Error("stream_budget_record_failed", "error", err)
+			}
 		}
 	}
 }

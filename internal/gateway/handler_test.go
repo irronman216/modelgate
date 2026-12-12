@@ -10,15 +10,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/krish/modelgate/internal/auth"
+	"github.com/krish/modelgate/internal/budget"
+	"github.com/krish/modelgate/internal/cache"
 	"github.com/krish/modelgate/internal/gateway"
 	"github.com/krish/modelgate/internal/providers"
 	"github.com/krish/modelgate/internal/providers/gemini"
 	"github.com/krish/modelgate/internal/providers/ollama"
 	"github.com/krish/modelgate/internal/providers/openai"
+	"github.com/krish/modelgate/internal/ratelimit"
 )
 
 func newTestLogger() *slog.Logger {
@@ -66,7 +70,7 @@ func TestHealthz(t *testing.T) {
 
 	h := gateway.NewHandler(map[string]providers.Provider{
 		"ollama": ollama.New(mockOllama.URL, "llama3.2"),
-	}, nil, newTestLogger())
+	}, gateway.Options{}, newTestLogger())
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -96,7 +100,7 @@ func TestChatCompletionsNonStreaming(t *testing.T) {
 
 	h := gateway.NewHandler(map[string]providers.Provider{
 		"ollama": ollama.New(mockOllama.URL, "llama3.2"),
-	}, nil, newTestLogger())
+	}, gateway.Options{}, newTestLogger())
 
 	body := bytes.NewBufferString(`{"model":"llama3.2","messages":[{"role":"user","content":"Hi"}]}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body)
@@ -127,7 +131,7 @@ func TestChatCompletionsStreaming(t *testing.T) {
 
 	h := gateway.NewHandler(map[string]providers.Provider{
 		"ollama": ollama.New(mockOllama.URL, "llama3.2"),
-	}, nil, newTestLogger())
+	}, gateway.Options{}, newTestLogger())
 
 	body := bytes.NewBufferString(`{"model":"llama3.2","messages":[{"role":"user","content":"Hi"}],"stream":true}`)
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", body)
@@ -167,9 +171,8 @@ func TestOpenAIAndGeminiRouting(t *testing.T) {
 	h := gateway.NewHandler(map[string]providers.Provider{
 		"openai": openai.New("sk-test", mockOpenAI.URL),
 		"gemini": gemini.New("gem-test", mockGemini.URL),
-	}, nil, newTestLogger())
+	}, gateway.Options{}, newTestLogger())
 
-	// Test OpenAI route
 	reqOA := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Hi"}]}`))
 	recOA := httptest.NewRecorder()
 	h.Routes().ServeHTTP(recOA, reqOA)
@@ -177,7 +180,6 @@ func TestOpenAIAndGeminiRouting(t *testing.T) {
 		t.Fatalf("openai route failed: status=%d provider=%q body=%s", recOA.Code, recOA.Header().Get("X-ModelGate-Provider"), recOA.Body.String())
 	}
 
-	// Test Gemini route
 	reqGem := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"gemini-2.5-flash","messages":[{"role":"user","content":"Hi"}]}`))
 	recGem := httptest.NewRecorder()
 	h.Routes().ServeHTTP(recGem, reqGem)
@@ -232,7 +234,7 @@ func TestAuthMiddlewareAndAllowedModels(t *testing.T) {
 
 	h := gateway.NewHandler(map[string]providers.Provider{
 		"ollama": ollama.New(mockOllama.URL, "llama3.2"),
-	}, ks, newTestLogger())
+	}, gateway.Options{AuthStore: ks}, newTestLogger())
 	routes := h.Routes()
 
 	// 1. Missing Authorization header -> 401
@@ -277,5 +279,95 @@ func TestAuthMiddlewareAndAllowedModels(t *testing.T) {
 	routes.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for valid key, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRateLimitBudgetCacheAndUsage(t *testing.T) {
+	rawKey, keyHash, prefix, _ := auth.GenerateKey()
+	ks := &mockKeyStore{
+		keys: map[string]*auth.APIKey{
+			keyHash: {
+				ID:               "key-rl",
+				ProjectID:        auth.DefaultProjectID,
+				Name:             "Friend 1",
+				KeyHash:          keyHash,
+				KeyPrefix:        prefix,
+				RateLimitRPM:     2,
+				DailyBudgetUSD:   0.001,
+				MonthlyBudgetUSD: 1.0,
+			},
+		},
+	}
+
+	var providerCalls atomic.Int32
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		providerCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"id":"chatcmpl-1",
+			"object":"chat.completion",
+			"model":"gpt-4o-mini",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"cached answer"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500}
+		}`))
+	}))
+	defer mockOpenAI.Close()
+
+	h := gateway.NewHandler(map[string]providers.Provider{
+		"openai": openai.New("sk-test", mockOpenAI.URL),
+	}, gateway.Options{
+		AuthStore:  ks,
+		Limiter:    ratelimit.NewMemory(),
+		Budgets:    budget.NewMemory(),
+		ExactCache: cache.NewMemoryExact(),
+	}, newTestLogger())
+	routes := h.Routes()
+
+	payload := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hello"}]}`
+
+	// 1st request: cache MISS, calls provider, records $0.00045
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(payload))
+	req1.Header.Set("Authorization", "Bearer "+rawKey)
+	rec1 := httptest.NewRecorder()
+	routes.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || rec1.Header().Get("X-ModelGate-Cache") != "MISS" {
+		t.Fatalf("expected 200 MISS on 1st call, got %d cache=%q", rec1.Code, rec1.Header().Get("X-ModelGate-Cache"))
+	}
+
+	// 2nd request: cache HIT, providerCalls remains 1
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(payload))
+	req2.Header.Set("Authorization", "Bearer "+rawKey)
+	rec2 := httptest.NewRecorder()
+	routes.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || rec2.Header().Get("X-ModelGate-Cache") != "HIT" {
+		t.Fatalf("expected 200 HIT on 2nd call, got %d cache=%q", rec2.Code, rec2.Header().Get("X-ModelGate-Cache"))
+	}
+	if providerCalls.Load() != 1 {
+		t.Fatalf("expected provider to be called once due to cache hit, got %d", providerCalls.Load())
+	}
+
+	// 3rd request: exceeds 2 RPM rate limit -> 429 + Retry-After
+	req3 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(payload))
+	req3.Header.Set("Authorization", "Bearer "+rawKey)
+	rec3 := httptest.NewRecorder()
+	routes.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusTooManyRequests || rec3.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 with Retry-After, got %d retry=%q", rec3.Code, rec3.Header().Get("Retry-After"))
+	}
+
+	// Check GET /v1/usage
+	reqUsage := httptest.NewRequest(http.MethodGet, "/v1/usage", nil)
+	reqUsage.Header.Set("Authorization", "Bearer "+rawKey)
+	recUsage := httptest.NewRecorder()
+	routes.ServeHTTP(recUsage, reqUsage)
+	if recUsage.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /v1/usage, got %d", recUsage.Code)
+	}
+	var usageResp map[string]any
+	if err := json.Unmarshal(recUsage.Body.Bytes(), &usageResp); err != nil {
+		t.Fatalf("decode usage: %v", err)
+	}
+	if usageResp["key_name"] != "Friend 1" {
+		t.Fatalf("unexpected key_name: %v", usageResp["key_name"])
 	}
 }

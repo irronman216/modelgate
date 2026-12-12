@@ -11,14 +11,19 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/krish/modelgate/internal/auth"
+	"github.com/krish/modelgate/internal/budget"
+	"github.com/krish/modelgate/internal/cache"
 	"github.com/krish/modelgate/internal/config"
 	"github.com/krish/modelgate/internal/gateway"
+	"github.com/krish/modelgate/internal/pricing"
 	"github.com/krish/modelgate/internal/providers"
 	"github.com/krish/modelgate/internal/providers/gemini"
 	"github.com/krish/modelgate/internal/providers/ollama"
 	"github.com/krish/modelgate/internal/providers/openai"
+	"github.com/krish/modelgate/internal/ratelimit"
 	"github.com/krish/modelgate/internal/store"
 )
 
@@ -34,6 +39,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	calc := pricing.NewCalculator()
+
 	var authStore auth.KeyStore
 	if cfg.DatabaseURL != "" {
 		pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
@@ -48,9 +55,34 @@ func main() {
 			os.Exit(1)
 		}
 		authStore = store.NewPostgres(pool)
+		if err := calc.LoadFromPostgres(ctx, pool); err != nil {
+			logger.Warn("pricing_load_failed_using_defaults", "error", err)
+		}
 		logger.Info("postgres_connected")
 	} else {
 		logger.Warn("database_url_not_set_auth_disabled")
+	}
+
+	var limiter ratelimit.Limiter
+	var budgets budget.Tracker
+	var exactCache cache.ExactCache
+
+	if cfg.RedisAddr != "" {
+		rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr})
+		if err := rdb.Ping(ctx).Err(); err != nil {
+			logger.Error("redis_ping_failed", "error", err)
+			os.Exit(1)
+		}
+		defer rdb.Close()
+		limiter = ratelimit.NewRedis(rdb)
+		budgets = budget.NewRedis(rdb)
+		exactCache = cache.NewRedisExact(rdb)
+		logger.Info("redis_connected", "addr", cfg.RedisAddr)
+	} else {
+		limiter = ratelimit.NewMemory()
+		budgets = budget.NewMemory()
+		exactCache = cache.NewMemoryExact()
+		logger.Warn("redis_addr_not_set_using_memory_fallback")
 	}
 
 	providersMap := map[string]providers.Provider{
@@ -59,7 +91,13 @@ func main() {
 		"gemini": gemini.New(cfg.GeminiAPIKey, ""),
 	}
 
-	handler := gateway.NewHandler(providersMap, authStore, logger)
+	handler := gateway.NewHandler(providersMap, gateway.Options{
+		AuthStore:  authStore,
+		Limiter:    limiter,
+		Budgets:    budgets,
+		ExactCache: exactCache,
+		Pricing:    calc,
+	}, logger)
 
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
