@@ -17,6 +17,7 @@ import (
 	"github.com/krish/modelgate/internal/budget"
 	"github.com/krish/modelgate/internal/cache"
 	"github.com/krish/modelgate/internal/config"
+	"github.com/krish/modelgate/internal/events"
 	"github.com/krish/modelgate/internal/gateway"
 	"github.com/krish/modelgate/internal/pricing"
 	"github.com/krish/modelgate/internal/providers"
@@ -92,6 +93,14 @@ func main() {
 		"gemini": gemini.New(cfg.GeminiAPIKey, ""),
 	}
 
+	var pub events.Publisher = events.NoopPublisher{}
+	if len(cfg.KafkaBrokers) > 0 {
+		kp := events.NewKafkaPublisher(cfg.KafkaBrokers, cfg.KafkaTopic, logger)
+		defer kp.Close()
+		pub = kp
+		logger.Info("kafka_publisher_enabled", "brokers", cfg.KafkaBrokers, "topic", cfg.KafkaTopic)
+	}
+
 	rtr := router.New(providersMap)
 	handler := gateway.NewHandler(providersMap, gateway.Options{
 		AuthStore:  authStore,
@@ -100,6 +109,7 @@ func main() {
 		ExactCache: exactCache,
 		Pricing:    calc,
 		Router:     rtr,
+		Publisher:  pub,
 	}, logger)
 
 	srv := &http.Server{

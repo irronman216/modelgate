@@ -14,6 +14,7 @@ import (
 	"github.com/krish/modelgate/internal/auth"
 	"github.com/krish/modelgate/internal/budget"
 	"github.com/krish/modelgate/internal/cache"
+	"github.com/krish/modelgate/internal/events"
 	"github.com/krish/modelgate/internal/pricing"
 	"github.com/krish/modelgate/internal/providers"
 	"github.com/krish/modelgate/internal/ratelimit"
@@ -33,6 +34,7 @@ type Options struct {
 	ExactCache cache.ExactCache
 	Pricing    *pricing.Calculator
 	Router     *router.Router
+	Publisher  events.Publisher
 }
 
 // Handler serves the OpenAI-compatible ModelGate HTTP API.
@@ -44,6 +46,7 @@ type Handler struct {
 	budgets    budget.Tracker
 	exactCache cache.ExactCache
 	pricing    *pricing.Calculator
+	publisher  events.Publisher
 	logger     *slog.Logger
 }
 
@@ -57,6 +60,10 @@ func NewHandler(providersMap map[string]providers.Provider, opts Options, logger
 	if rtr == nil {
 		rtr = router.New(providersMap)
 	}
+	pub := opts.Publisher
+	if pub == nil {
+		pub = events.NoopPublisher{}
+	}
 	return &Handler{
 		providers:  providersMap,
 		router:     rtr,
@@ -65,6 +72,7 @@ func NewHandler(providersMap map[string]providers.Provider, opts Options, logger
 		budgets:    opts.Budgets,
 		exactCache: opts.ExactCache,
 		pricing:    calc,
+		publisher:  pub,
 		logger:     logger,
 	}
 }
@@ -195,6 +203,8 @@ func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	reqID := w.Header().Get("X-Request-Id")
 	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
 
 	var req providers.ChatRequest
@@ -208,8 +218,31 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	key, hasKey := auth.FromContext(r.Context())
+	projectID := auth.DefaultProjectID
+	apiKeyID := ""
+	if hasKey {
+		if key.ProjectID != "" {
+			projectID = key.ProjectID
+		}
+		apiKeyID = key.ID
+	}
+
+	promptText := lastUserPrompt(req.Messages)
+
 	if hasKey && req.Model != "" && !key.IsModelAllowed(req.Model) {
 		writeError(w, http.StatusForbidden, "model_not_allowed", fmt.Sprintf("Model %q is not allowed for this API key", req.Model))
+		h.publishEvent(events.RequestEvent{
+			RequestID:   reqID,
+			Timestamp:   events.FormatTimestamp(started),
+			ProjectID:   projectID,
+			APIKeyID:    apiKeyID,
+			Model:       req.Model,
+			StatusCode:  http.StatusForbidden,
+			ErrorType:   "model_not_allowed",
+			LatencyMS:   uint32(time.Since(started).Milliseconds()),
+			CacheStatus: "miss",
+			Prompt:      promptText,
+		})
 		return
 	}
 
@@ -220,6 +253,18 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		} else if !res.Allowed {
 			w.Header().Set("Retry-After", strconv.Itoa(res.RetryAfterSeconds))
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "Rate limit exceeded; please retry later")
+			h.publishEvent(events.RequestEvent{
+				RequestID:   reqID,
+				Timestamp:   events.FormatTimestamp(started),
+				ProjectID:   projectID,
+				APIKeyID:    apiKeyID,
+				Model:       req.Model,
+				StatusCode:  http.StatusTooManyRequests,
+				ErrorType:   "rate_limit_exceeded",
+				LatencyMS:   uint32(time.Since(started).Milliseconds()),
+				CacheStatus: "miss",
+				Prompt:      promptText,
+			})
 			return
 		}
 	}
@@ -230,13 +275,20 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			h.logger.Error("budget_check_failed", "error", err)
 		} else if !bStatus.Allowed {
 			writeError(w, http.StatusPaymentRequired, "budget_exceeded", "Daily or monthly budget cap reached")
+			h.publishEvent(events.RequestEvent{
+				RequestID:   reqID,
+				Timestamp:   events.FormatTimestamp(started),
+				ProjectID:   projectID,
+				APIKeyID:    apiKeyID,
+				Model:       req.Model,
+				StatusCode:  http.StatusPaymentRequired,
+				ErrorType:   "budget_exceeded",
+				LatencyMS:   uint32(time.Since(started).Milliseconds()),
+				CacheStatus: "miss",
+				Prompt:      promptText,
+			})
 			return
 		}
-	}
-
-	projectID := auth.DefaultProjectID
-	if hasKey && key.ProjectID != "" {
-		projectID = key.ProjectID
 	}
 
 	var cacheKey string
@@ -249,13 +301,26 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 				w.Header().Set("X-ModelGate-Cache", "HIT")
 				w.Header().Set("X-ModelGate-Cost", "0.000000")
 				writeJSON(w, http.StatusOK, cached)
+				h.publishEvent(events.RequestEvent{
+					RequestID:   reqID,
+					Timestamp:   events.FormatTimestamp(started),
+					ProjectID:   projectID,
+					APIKeyID:    apiKeyID,
+					Provider:    "cache",
+					Model:       req.Model,
+					StatusCode:  http.StatusOK,
+					LatencyMS:   uint32(time.Since(started).Milliseconds()),
+					CacheStatus: "exact",
+					Prompt:      promptText,
+					Response:    firstChoiceContent(cached),
+				})
 				return
 			}
 		}
 	}
 
 	if req.Stream {
-		h.handleStream(w, r, &req, key)
+		h.handleStream(w, r, &req, key, started, reqID, projectID, apiKeyID, promptText)
 		return
 	}
 
@@ -263,6 +328,18 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		h.logger.Error("provider_chat_failed", "model", req.Model, "error", err)
 		writeError(w, http.StatusBadGateway, "provider_error", err.Error())
+		h.publishEvent(events.RequestEvent{
+			RequestID:   reqID,
+			Timestamp:   events.FormatTimestamp(started),
+			ProjectID:   projectID,
+			APIKeyID:    apiKeyID,
+			Model:       req.Model,
+			StatusCode:  http.StatusBadGateway,
+			ErrorType:   "provider_error",
+			LatencyMS:   uint32(time.Since(started).Milliseconds()),
+			CacheStatus: "miss",
+			Prompt:      promptText,
+		})
 		return
 	}
 
@@ -271,11 +348,14 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("X-ModelGate-Fallback", strconv.FormatBool(res.FallbackUsed))
 
 	var costUSD float64
+	var promptTokens, completionTokens uint32
 	if res.Response.Usage != nil {
 		modelName := res.Model
 		if res.Response.Model != "" {
 			modelName = res.Response.Model
 		}
+		promptTokens = uint32(res.Response.Usage.PromptTokens)
+		completionTokens = uint32(res.Response.Usage.CompletionTokens)
 		costUSD = h.pricing.Calculate(modelName, res.Response.Usage.PromptTokens, res.Response.Usage.CompletionTokens)
 	}
 	w.Header().Set("X-ModelGate-Cost", fmt.Sprintf("%.6f", costUSD))
@@ -293,9 +373,31 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	writeJSON(w, http.StatusOK, res.Response)
+
+	var fallbackFlag uint8
+	if res.FallbackUsed {
+		fallbackFlag = 1
+	}
+	h.publishEvent(events.RequestEvent{
+		RequestID:        reqID,
+		Timestamp:        events.FormatTimestamp(started),
+		ProjectID:        projectID,
+		APIKeyID:         apiKeyID,
+		Provider:         res.ProviderName,
+		Model:            res.Model,
+		StatusCode:       http.StatusOK,
+		LatencyMS:        uint32(time.Since(started).Milliseconds()),
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		CostUSD:          costUSD,
+		CacheStatus:      "miss",
+		FallbackUsed:     fallbackFlag,
+		Prompt:           promptText,
+		Response:         firstChoiceContent(res.Response),
+	})
 }
 
-func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *providers.ChatRequest, key *auth.APIKey) {
+func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *providers.ChatRequest, key *auth.APIKey, started time.Time, reqID, projectID, apiKeyID, promptText string) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "server_error", "Streaming is not supported by this connection")
@@ -306,6 +408,19 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *prov
 	if err != nil {
 		h.logger.Error("provider_stream_failed", "model", req.Model, "error", err)
 		writeError(w, http.StatusBadGateway, "provider_error", err.Error())
+		h.publishEvent(events.RequestEvent{
+			RequestID:   reqID,
+			Timestamp:   events.FormatTimestamp(started),
+			ProjectID:   projectID,
+			APIKeyID:    apiKeyID,
+			Model:       req.Model,
+			StatusCode:  http.StatusBadGateway,
+			ErrorType:   "provider_error",
+			LatencyMS:   uint32(time.Since(started).Milliseconds()),
+			CacheStatus: "miss",
+			Streamed:    1,
+			Prompt:      promptText,
+		})
 		return
 	}
 
@@ -319,6 +434,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *prov
 	flusher.Flush()
 
 	var finalUsage *providers.Usage
+	var ttfbMS uint32
 	for chunk := range res.Chunks {
 		if chunk.Err != nil {
 			h.logger.Error("stream_chunk_error", "provider", res.ProviderName, "error", chunk.Err)
@@ -330,6 +446,9 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *prov
 			break
 		}
 		if len(chunk.Data) > 0 {
+			if ttfbMS == 0 {
+				ttfbMS = uint32(time.Since(started).Milliseconds())
+			}
 			var probe struct {
 				Usage *providers.Usage `json:"usage"`
 			}
@@ -341,9 +460,13 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *prov
 		}
 	}
 
-	if key != nil && h.budgets != nil && finalUsage != nil {
-		costUSD := h.pricing.Calculate(res.Model, finalUsage.PromptTokens, finalUsage.CompletionTokens)
-		if costUSD > 0 {
+	var costUSD float64
+	var promptTokens, completionTokens uint32
+	if finalUsage != nil {
+		promptTokens = uint32(finalUsage.PromptTokens)
+		completionTokens = uint32(finalUsage.CompletionTokens)
+		costUSD = h.pricing.Calculate(res.Model, finalUsage.PromptTokens, finalUsage.CompletionTokens)
+		if key != nil && h.budgets != nil && costUSD > 0 {
 			recCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			if err := h.budgets.RecordSpend(recCtx, key.ID, costUSD); err != nil {
@@ -351,6 +474,54 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *prov
 			}
 		}
 	}
+
+	var fallbackFlag uint8
+	if res.FallbackUsed {
+		fallbackFlag = 1
+	}
+	h.publishEvent(events.RequestEvent{
+		RequestID:        reqID,
+		Timestamp:        events.FormatTimestamp(started),
+		ProjectID:        projectID,
+		APIKeyID:         apiKeyID,
+		Provider:         res.ProviderName,
+		Model:            res.Model,
+		StatusCode:       http.StatusOK,
+		LatencyMS:        uint32(time.Since(started).Milliseconds()),
+		TTFBMS:           ttfbMS,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		CostUSD:          costUSD,
+		CacheStatus:      "miss",
+		Streamed:         1,
+		FallbackUsed:     fallbackFlag,
+		Prompt:           promptText,
+	})
+}
+
+func (h *Handler) publishEvent(ev events.RequestEvent) {
+	if h.publisher != nil {
+		h.publisher.Publish(ev)
+	}
+}
+
+func lastUserPrompt(msgs []providers.Message) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			return msgs[i].Content
+		}
+	}
+	if len(msgs) > 0 {
+		return msgs[len(msgs)-1].Content
+	}
+	return ""
+}
+
+func firstChoiceContent(resp *providers.ChatResponse) string {
+	if resp == nil || len(resp.Choices) == 0 {
+		return ""
+	}
+	return resp.Choices[0].Message.Content
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

@@ -17,6 +17,7 @@ import (
 	"github.com/krish/modelgate/internal/auth"
 	"github.com/krish/modelgate/internal/budget"
 	"github.com/krish/modelgate/internal/cache"
+	"github.com/krish/modelgate/internal/events"
 	"github.com/krish/modelgate/internal/gateway"
 	"github.com/krish/modelgate/internal/providers"
 	"github.com/krish/modelgate/internal/providers/gemini"
@@ -402,5 +403,42 @@ func TestGatewayAliasFallbackOnProviderOutage(t *testing.T) {
 	}
 	if rec.Header().Get("X-ModelGate-Fallback") != "true" {
 		t.Fatalf("expected X-ModelGate-Fallback=true, got %q", rec.Header().Get("X-ModelGate-Fallback"))
+	}
+}
+
+type mockPublisher struct {
+	events []events.RequestEvent
+}
+
+func (m *mockPublisher) Publish(ev events.RequestEvent) {
+	m.events = append(m.events, ev)
+}
+func (m *mockPublisher) Close() error { return nil }
+
+func TestGatewayPublishesRequestEvents(t *testing.T) {
+	mockOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"llama3.2","choices":[{"index":0,"message":{"role":"assistant","content":"hi there"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`))
+	}))
+	defer mockOllama.Close()
+
+	pub := &mockPublisher{}
+	h := gateway.NewHandler(map[string]providers.Provider{
+		"ollama": ollama.New(mockOllama.URL, "llama3.2"),
+	}, gateway.Options{Publisher: pub}, newTestLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"llama3.2","messages":[{"role":"user","content":"hello"}]}`))
+	rec := httptest.NewRecorder()
+	h.Routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if len(pub.events) != 1 {
+		t.Fatalf("expected 1 published event, got %d", len(pub.events))
+	}
+	ev := pub.events[0]
+	if ev.Provider != "ollama" || ev.PromptTokens != 10 || ev.CompletionTokens != 2 || ev.Response != "hi there" {
+		t.Fatalf("unexpected event payload: %+v", ev)
 	}
 }
