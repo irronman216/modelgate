@@ -371,3 +371,36 @@ func TestRateLimitBudgetCacheAndUsage(t *testing.T) {
 		t.Fatalf("unexpected key_name: %v", usageResp["key_name"])
 	}
 }
+
+func TestGatewayAliasFallbackOnProviderOutage(t *testing.T) {
+	mockOpenAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"openai outage"}`))
+	}))
+	defer mockOpenAI.Close()
+
+	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"Fallback Gemini answer"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}`))
+	}))
+	defer mockGemini.Close()
+
+	h := gateway.NewHandler(map[string]providers.Provider{
+		"openai": openai.New("sk-test", mockOpenAI.URL),
+		"gemini": gemini.New("gem-test", mockGemini.URL),
+	}, gateway.Options{}, newTestLogger())
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"fast","messages":[{"role":"user","content":"Hi"}]}`))
+	rec := httptest.NewRecorder()
+	h.Routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 via fallback, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-ModelGate-Provider") != "gemini" {
+		t.Fatalf("expected X-ModelGate-Provider=gemini, got %q", rec.Header().Get("X-ModelGate-Provider"))
+	}
+	if rec.Header().Get("X-ModelGate-Fallback") != "true" {
+		t.Fatalf("expected X-ModelGate-Fallback=true, got %q", rec.Header().Get("X-ModelGate-Fallback"))
+	}
+}

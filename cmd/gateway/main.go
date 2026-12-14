@@ -24,6 +24,7 @@ import (
 	"github.com/krish/modelgate/internal/providers/ollama"
 	"github.com/krish/modelgate/internal/providers/openai"
 	"github.com/krish/modelgate/internal/ratelimit"
+	"github.com/krish/modelgate/internal/router"
 	"github.com/krish/modelgate/internal/store"
 )
 
@@ -91,12 +92,14 @@ func main() {
 		"gemini": gemini.New(cfg.GeminiAPIKey, ""),
 	}
 
+	rtr := router.New(providersMap)
 	handler := gateway.NewHandler(providersMap, gateway.Options{
 		AuthStore:  authStore,
 		Limiter:    limiter,
 		Budgets:    budgets,
 		ExactCache: exactCache,
 		Pricing:    calc,
+		Router:     rtr,
 	}, logger)
 
 	srv := &http.Server{

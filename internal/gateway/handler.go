@@ -9,7 +9,6 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/krish/modelgate/internal/auth"
@@ -18,6 +17,7 @@ import (
 	"github.com/krish/modelgate/internal/pricing"
 	"github.com/krish/modelgate/internal/providers"
 	"github.com/krish/modelgate/internal/ratelimit"
+	"github.com/krish/modelgate/internal/router"
 )
 
 const (
@@ -32,11 +32,13 @@ type Options struct {
 	Budgets    budget.Tracker
 	ExactCache cache.ExactCache
 	Pricing    *pricing.Calculator
+	Router     *router.Router
 }
 
 // Handler serves the OpenAI-compatible ModelGate HTTP API.
 type Handler struct {
 	providers  map[string]providers.Provider
+	router     *router.Router
 	authStore  auth.KeyStore
 	limiter    ratelimit.Limiter
 	budgets    budget.Tracker
@@ -51,8 +53,13 @@ func NewHandler(providersMap map[string]providers.Provider, opts Options, logger
 	if calc == nil {
 		calc = pricing.NewCalculator()
 	}
+	rtr := opts.Router
+	if rtr == nil {
+		rtr = router.New(providersMap)
+	}
 	return &Handler{
 		providers:  providersMap,
+		router:     rtr,
 		authStore:  opts.AuthStore,
 		limiter:    opts.Limiter,
 		budgets:    opts.Budgets,
@@ -130,6 +137,9 @@ func (h *Handler) handleHealthz(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 	models := []map[string]any{
+		{"id": "smart", "object": "model", "owned_by": "modelgate"},
+		{"id": "fast", "object": "model", "owned_by": "modelgate"},
+		{"id": "cheap", "object": "model", "owned_by": "modelgate"},
 		{"id": "gpt-4o", "object": "model", "owned_by": "openai"},
 		{"id": "gpt-4o-mini", "object": "model", "owned_by": "openai"},
 		{"id": "gemini-2.5-flash", "object": "model", "owned_by": "gemini"},
@@ -182,21 +192,6 @@ func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
 		"monthly_budget_usd":    key.MonthlyBudgetUSD,
 		"resets_at":             bStatus.ResetsAt.Format(time.RFC3339),
 	})
-}
-
-func (h *Handler) selectProvider(model string) (providers.Provider, bool) {
-	m := strings.ToLower(strings.TrimSpace(model))
-	var target string
-	switch {
-	case strings.HasPrefix(m, "gpt-"), strings.HasPrefix(m, "o1"), strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"):
-		target = "openai"
-	case strings.HasPrefix(m, "gemini-"):
-		target = "gemini"
-	default:
-		target = "ollama"
-	}
-	p, ok := h.providers[target]
-	return p, ok
 }
 
 func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
@@ -259,34 +254,29 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	provider, ok := h.selectProvider(req.Model)
-	if !ok {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("No provider configured for model %q", req.Model))
-		return
-	}
-
-	w.Header().Set("X-ModelGate-Provider", provider.Name())
-	w.Header().Set("X-ModelGate-Cache", "MISS")
-
 	if req.Stream {
-		h.handleStream(w, r, provider, &req, key)
+		h.handleStream(w, r, &req, key)
 		return
 	}
 
-	resp, err := provider.Chat(r.Context(), &req)
+	res, err := h.router.ExecuteChat(r.Context(), &req)
 	if err != nil {
-		h.logger.Error("provider_chat_failed", "provider", provider.Name(), "error", err)
+		h.logger.Error("provider_chat_failed", "model", req.Model, "error", err)
 		writeError(w, http.StatusBadGateway, "provider_error", err.Error())
 		return
 	}
 
+	w.Header().Set("X-ModelGate-Provider", res.ProviderName)
+	w.Header().Set("X-ModelGate-Cache", "MISS")
+	w.Header().Set("X-ModelGate-Fallback", strconv.FormatBool(res.FallbackUsed))
+
 	var costUSD float64
-	if resp.Usage != nil {
-		modelName := resp.Model
-		if modelName == "" {
-			modelName = req.Model
+	if res.Response.Usage != nil {
+		modelName := res.Model
+		if res.Response.Model != "" {
+			modelName = res.Response.Model
 		}
-		costUSD = h.pricing.Calculate(modelName, resp.Usage.PromptTokens, resp.Usage.CompletionTokens)
+		costUSD = h.pricing.Calculate(modelName, res.Response.Usage.PromptTokens, res.Response.Usage.CompletionTokens)
 	}
 	w.Header().Set("X-ModelGate-Cost", fmt.Sprintf("%.6f", costUSD))
 
@@ -297,28 +287,31 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if h.exactCache != nil && cacheKey != "" {
-		if err := h.exactCache.Set(r.Context(), cacheKey, resp, defaultCacheTTL); err != nil {
+		if err := h.exactCache.Set(r.Context(), cacheKey, res.Response, defaultCacheTTL); err != nil {
 			h.logger.Error("cache_set_failed", "error", err)
 		}
 	}
 
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, res.Response)
 }
 
-func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, provider providers.Provider, req *providers.ChatRequest, key *auth.APIKey) {
+func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *providers.ChatRequest, key *auth.APIKey) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "server_error", "Streaming is not supported by this connection")
 		return
 	}
 
-	chunks, err := provider.ChatStream(r.Context(), req)
+	res, err := h.router.ExecuteStream(r.Context(), req)
 	if err != nil {
-		h.logger.Error("provider_stream_failed", "provider", provider.Name(), "error", err)
+		h.logger.Error("provider_stream_failed", "model", req.Model, "error", err)
 		writeError(w, http.StatusBadGateway, "provider_error", err.Error())
 		return
 	}
 
+	w.Header().Set("X-ModelGate-Provider", res.ProviderName)
+	w.Header().Set("X-ModelGate-Cache", "MISS")
+	w.Header().Set("X-ModelGate-Fallback", strconv.FormatBool(res.FallbackUsed))
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -326,9 +319,9 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, provider 
 	flusher.Flush()
 
 	var finalUsage *providers.Usage
-	for chunk := range chunks {
+	for chunk := range res.Chunks {
 		if chunk.Err != nil {
-			h.logger.Error("stream_chunk_error", "provider", provider.Name(), "error", chunk.Err)
+			h.logger.Error("stream_chunk_error", "provider", res.ProviderName, "error", chunk.Err)
 			return
 		}
 		if chunk.Done {
@@ -349,7 +342,7 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, provider 
 	}
 
 	if key != nil && h.budgets != nil && finalUsage != nil {
-		costUSD := h.pricing.Calculate(req.Model, finalUsage.PromptTokens, finalUsage.CompletionTokens)
+		costUSD := h.pricing.Calculate(res.Model, finalUsage.PromptTokens, finalUsage.CompletionTokens)
 		if costUSD > 0 {
 			recCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
