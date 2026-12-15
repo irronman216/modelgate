@@ -5,9 +5,14 @@ import (
 	"strings"
 )
 
-// Config holds the runtime configuration for the ModelGate gateway and ingestor.
+// Config holds the runtime configuration for the ModelGate gateway, admin API, and ingestor.
 type Config struct {
 	Port               string
+	AdminPort          string
+	AdminEmail         string
+	AdminPassword      string
+	AdminJWTSecret     string
+	GatewayURL         string
 	LogLevel           string
 	DatabaseURL        string
 	RedisAddr          string
@@ -35,6 +40,11 @@ func Load() Config {
 
 	return Config{
 		Port:               getEnv("PORT", "8080"),
+		AdminPort:          getEnv("ADMIN_PORT", "8081"),
+		AdminEmail:         getEnv("ADMIN_EMAIL", "admin@modelgate.local"),
+		AdminPassword:      getEnv("ADMIN_PASSWORD", "admin123"),
+		AdminJWTSecret:     getEnv("ADMIN_JWT_SECRET", "modelgate-dev-jwt-secret-change-me"),
+		GatewayURL:         strings.TrimRight(getEnv("GATEWAY_URL", "http://localhost:8080"), "/"),
 		LogLevel:           strings.ToLower(getEnv("LOG_LEVEL", "info")),
 		DatabaseURL:        getEnv("DATABASE_URL", ""),
 		RedisAddr:          getEnv("REDIS_ADDR", ""),
