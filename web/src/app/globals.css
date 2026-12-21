@@ -24,3 +24,41 @@ code, pre, .font-mono {
     linear-gradient(to bottom, rgba(255, 255, 255, 0.035) 1px, transparent 1px);
   background-size: 44px 44px;
 }
+
+@keyframes beam-x {
+  0% {
+    transform: translateX(-100%);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(400%);
+    opacity: 0;
+  }
+}
+
+@keyframes border-spin {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.animate-beam-x {
+  animation: beam-x 3.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.animate-border-glow {
+  background-size: 200% 200%;
+  animation: border-spin 6s ease infinite;
+}
