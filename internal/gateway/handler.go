@@ -19,6 +19,7 @@ import (
 	"github.com/krish/modelgate/internal/providers"
 	"github.com/krish/modelgate/internal/ratelimit"
 	"github.com/krish/modelgate/internal/router"
+	"github.com/krish/modelgate/internal/telemetry"
 )
 
 const (
@@ -28,26 +29,30 @@ const (
 
 // Options configures optional gateway middleware and services.
 type Options struct {
-	AuthStore  auth.KeyStore
-	Limiter    ratelimit.Limiter
-	Budgets    budget.Tracker
-	ExactCache cache.ExactCache
-	Pricing    *pricing.Calculator
-	Router     *router.Router
-	Publisher  events.Publisher
+	AuthStore     auth.KeyStore
+	Limiter       ratelimit.Limiter
+	Budgets       budget.Tracker
+	ExactCache    cache.ExactCache
+	SemanticCache cache.SemanticCache
+	Pricing       *pricing.Calculator
+	Router        *router.Router
+	Publisher     events.Publisher
+	Metrics       *telemetry.Metrics
 }
 
 // Handler serves the OpenAI-compatible ModelGate HTTP API.
 type Handler struct {
-	providers  map[string]providers.Provider
-	router     *router.Router
-	authStore  auth.KeyStore
-	limiter    ratelimit.Limiter
-	budgets    budget.Tracker
-	exactCache cache.ExactCache
-	pricing    *pricing.Calculator
-	publisher  events.Publisher
-	logger     *slog.Logger
+	providers     map[string]providers.Provider
+	router        *router.Router
+	authStore     auth.KeyStore
+	limiter       ratelimit.Limiter
+	budgets       budget.Tracker
+	exactCache    cache.ExactCache
+	semanticCache cache.SemanticCache
+	pricing       *pricing.Calculator
+	publisher     events.Publisher
+	metrics       *telemetry.Metrics
+	logger        *slog.Logger
 }
 
 // NewHandler creates a new gateway HTTP handler.
@@ -64,16 +69,22 @@ func NewHandler(providersMap map[string]providers.Provider, opts Options, logger
 	if pub == nil {
 		pub = events.NoopPublisher{}
 	}
+	met := opts.Metrics
+	if met == nil {
+		met = telemetry.NewMetrics()
+	}
 	return &Handler{
-		providers:  providersMap,
-		router:     rtr,
-		authStore:  opts.AuthStore,
-		limiter:    opts.Limiter,
-		budgets:    opts.Budgets,
-		exactCache: opts.ExactCache,
-		pricing:    calc,
-		publisher:  pub,
-		logger:     logger,
+		providers:     providersMap,
+		router:        rtr,
+		authStore:     opts.AuthStore,
+		limiter:       opts.Limiter,
+		budgets:       opts.Budgets,
+		exactCache:    opts.ExactCache,
+		semanticCache: opts.SemanticCache,
+		pricing:       calc,
+		publisher:     pub,
+		metrics:       met,
+		logger:        logger,
 	}
 }
 
@@ -81,6 +92,7 @@ func NewHandler(providersMap map[string]providers.Provider, opts Options, logger
 func (h *Handler) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", h.handleHealthz)
+	mux.HandleFunc("GET /metrics", h.metrics.Handler())
 
 	v1Mux := http.NewServeMux()
 	v1Mux.HandleFunc("GET /v1/models", h.handleModels)
@@ -300,13 +312,42 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var cacheKey string
-	if h.exactCache != nil && cache.IsCacheable(&req) {
-		var err error
-		cacheKey, err = cache.BuildExactKey(projectID, &req)
-		if err == nil {
-			if cached, hit, getErr := h.exactCache.Get(r.Context(), cacheKey); getErr == nil && hit {
-				w.Header().Set("X-ModelGate-Provider", "cache")
-				w.Header().Set("X-ModelGate-Cache", "HIT")
+	if cache.IsCacheable(&req) {
+		if h.exactCache != nil {
+			var err error
+			cacheKey, err = cache.BuildExactKey(projectID, &req)
+			if err == nil {
+				if cached, hit, getErr := h.exactCache.Get(r.Context(), cacheKey); getErr == nil && hit {
+					h.metrics.RequestsTotal.Add(1)
+					h.metrics.CacheExactHits.Add(1)
+					w.Header().Set("X-ModelGate-Provider", "cache")
+					w.Header().Set("X-ModelGate-Cache", "HIT")
+					w.Header().Set("X-ModelGate-Cost", "0.000000")
+					writeJSON(w, http.StatusOK, cached)
+					h.publishEvent(events.RequestEvent{
+						RequestID:   reqID,
+						Timestamp:   events.FormatTimestamp(started),
+						ProjectID:   projectID,
+						APIKeyID:    apiKeyID,
+						Provider:    "cache",
+						Model:       req.Model,
+						StatusCode:  http.StatusOK,
+						LatencyMS:   uint32(time.Since(started).Milliseconds()),
+						CacheStatus: "exact",
+						Prompt:      promptText,
+						Response:    firstChoiceContent(cached),
+					})
+					return
+				}
+			}
+		}
+
+		if h.semanticCache != nil && promptText != "" {
+			if cached, hit, semErr := h.semanticCache.Lookup(r.Context(), projectID, req.Model, promptText); semErr == nil && hit {
+				h.metrics.RequestsTotal.Add(1)
+				h.metrics.CacheSemanticHits.Add(1)
+				w.Header().Set("X-ModelGate-Provider", "semantic-cache")
+				w.Header().Set("X-ModelGate-Cache", "SEMANTIC")
 				w.Header().Set("X-ModelGate-Cost", "0.000000")
 				writeJSON(w, http.StatusOK, cached)
 				h.publishEvent(events.RequestEvent{
@@ -314,11 +355,11 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 					Timestamp:   events.FormatTimestamp(started),
 					ProjectID:   projectID,
 					APIKeyID:    apiKeyID,
-					Provider:    "cache",
+					Provider:    "semantic-cache",
 					Model:       req.Model,
 					StatusCode:  http.StatusOK,
 					LatencyMS:   uint32(time.Since(started).Milliseconds()),
-					CacheStatus: "exact",
+					CacheStatus: "semantic",
 					Prompt:      promptText,
 					Response:    firstChoiceContent(cached),
 				})
@@ -326,6 +367,8 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
+
+	h.metrics.RequestsTotal.Add(1)
 
 	if req.Stream {
 		h.handleStream(w, r, &req, key, started, reqID, projectID, apiKeyID, promptText)
@@ -379,6 +422,14 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			h.logger.Error("cache_set_failed", "error", err)
 		}
 	}
+	if h.semanticCache != nil && cache.IsCacheable(&req) && promptText != "" {
+		go func(pID, mdl, pmt string, rCopy *providers.ChatResponse) {
+			sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = h.semanticCache.Store(sCtx, pID, mdl, pmt, rCopy, 30*time.Minute)
+		}(projectID, req.Model, promptText, res.Response)
+	}
+	h.metrics.RequestLatencyMS.Add(uint64(time.Since(started).Milliseconds()))
 
 	writeJSON(w, http.StatusOK, res.Response)
 

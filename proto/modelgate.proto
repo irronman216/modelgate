@@ -1,0 +1,98 @@
+syntax = "proto3";
+
+package modelgate.v1;
+
+option go_package = "github.com/krish/modelgate/gen/modelgate/v1;modelgatev1";
+
+service KeyService {
+  rpc ValidateKey (ValidateKeyRequest) returns (ValidateKeyResponse);
+  rpc CreateKey (CreateKeyRequest) returns (CreateKeyResponse);
+  rpc RevokeKey (RevokeKeyRequest) returns (RevokeKeyResponse);
+  rpc GetBudgetStatus (BudgetStatusRequest) returns (BudgetStatusResponse);
+  rpc RecordSpend (RecordSpendRequest) returns (RecordSpendResponse);
+}
+
+service CacheService {
+  rpc Lookup (CacheLookupRequest) returns (CacheLookupResponse);
+  rpc Store (CacheStoreRequest) returns (CacheStoreResponse);
+}
+
+message ValidateKeyRequest {
+  string key_hash = 1;
+}
+
+message ValidateKeyResponse {
+  bool valid = 1;
+  string key_id = 2;
+  string project_id = 3;
+  int32 rate_limit_rpm = 4;
+  double daily_budget_usd = 5;
+  double monthly_budget_usd = 6;
+  repeated string allowed_models = 7;
+}
+
+message CreateKeyRequest {
+  string project_id = 1;
+  string name = 2;
+  int32 rate_limit_rpm = 3;
+  double daily_budget_usd = 4;
+  double monthly_budget_usd = 5;
+  repeated string allowed_models = 6;
+}
+
+message CreateKeyResponse {
+  string key_id = 1;
+  string raw_key = 2;
+  string key_prefix = 3;
+}
+
+message RevokeKeyRequest {
+  string key_id = 1;
+}
+
+message RevokeKeyResponse {
+  bool revoked = 1;
+}
+
+message BudgetStatusRequest {
+  string key_id = 1;
+}
+
+message BudgetStatusResponse {
+  double spent_today_usd = 1;
+  double spent_month_usd = 2;
+}
+
+message RecordSpendRequest {
+  string key_id = 1;
+  double cost_usd = 2;
+}
+
+message RecordSpendResponse {
+  bool ok = 1;
+}
+
+message CacheLookupRequest {
+  string project_id = 1;
+  string model = 2;
+  string prompt = 3;
+  double similarity_threshold = 4;
+}
+
+message CacheLookupResponse {
+  bool hit = 1;
+  string cache_type = 2; // exact | semantic
+  bytes response_json = 3;
+}
+
+message CacheStoreRequest {
+  string project_id = 1;
+  string model = 2;
+  string prompt = 3;
+  bytes response_json = 4;
+  int64 ttl_seconds = 5;
+}
+
+message CacheStoreResponse {
+  bool stored = 1;
+}

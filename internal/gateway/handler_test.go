@@ -457,3 +457,18 @@ func TestGatewayCORSPreflight(t *testing.T) {
 		t.Fatalf("expected CORS Allow-Origin *, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
 	}
 }
+
+func TestGatewayMetricsEndpoint(t *testing.T) {
+	h := gateway.NewHandler(map[string]providers.Provider{}, gateway.Options{}, newTestLogger())
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	rec := httptest.NewRecorder()
+
+	h.Routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /metrics, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "modelgate_requests_total") {
+		t.Fatalf("expected prometheus counter in /metrics output, got %s", rec.Body.String())
+	}
+}

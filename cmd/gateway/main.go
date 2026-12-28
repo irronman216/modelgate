@@ -27,6 +27,7 @@ import (
 	"github.com/krish/modelgate/internal/ratelimit"
 	"github.com/krish/modelgate/internal/router"
 	"github.com/krish/modelgate/internal/store"
+	"github.com/krish/modelgate/internal/telemetry"
 )
 
 func main() {
@@ -44,6 +45,7 @@ func main() {
 	calc := pricing.NewCalculator()
 
 	var authStore auth.KeyStore
+	var semanticCache cache.SemanticCache
 	if cfg.DatabaseURL != "" {
 		pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
 		if err != nil {
@@ -57,6 +59,7 @@ func main() {
 			os.Exit(1)
 		}
 		authStore = store.NewPostgres(pool)
+		semanticCache = cache.NewPostgresSemantic(pool, cache.NewOllamaEmbedder(cfg.OllamaBaseURL, "nomic-embed-text"), cache.DefaultSimilarityThreshold)
 		if err := calc.LoadFromPostgres(ctx, pool); err != nil {
 			logger.Warn("pricing_load_failed_using_defaults", "error", err)
 		}
@@ -103,13 +106,15 @@ func main() {
 
 	rtr := router.New(providersMap)
 	handler := gateway.NewHandler(providersMap, gateway.Options{
-		AuthStore:  authStore,
-		Limiter:    limiter,
-		Budgets:    budgets,
-		ExactCache: exactCache,
-		Pricing:    calc,
-		Router:     rtr,
-		Publisher:  pub,
+		AuthStore:     authStore,
+		Limiter:       limiter,
+		Budgets:       budgets,
+		ExactCache:    exactCache,
+		SemanticCache: semanticCache,
+		Pricing:       calc,
+		Router:        rtr,
+		Publisher:     pub,
+		Metrics:       telemetry.NewMetrics(),
 	}, logger)
 
 	srv := &http.Server{
