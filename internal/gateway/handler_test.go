@@ -442,3 +442,18 @@ func TestGatewayPublishesRequestEvents(t *testing.T) {
 		t.Fatalf("unexpected event payload: %+v", ev)
 	}
 }
+
+func TestGatewayCORSPreflight(t *testing.T) {
+	h := gateway.NewHandler(map[string]providers.Provider{}, gateway.Options{}, newTestLogger())
+	req := httptest.NewRequest(http.MethodOptions, "/v1/usage", nil)
+	rec := httptest.NewRecorder()
+
+	h.Routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for OPTIONS preflight, got %d", rec.Code)
+	}
+	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("expected CORS Allow-Origin *, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+}
