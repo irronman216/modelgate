@@ -34,6 +34,7 @@ import {
   TimeseriesChart,
   TimeseriesPoint,
 } from "@/components/TimeseriesChart";
+import { AnimatedNumber, SpotlightCard } from "@/components/MotionPrimitives";
 
 const ADMIN_API_URL =
   process.env.NEXT_PUBLIC_ADMIN_API_URL ?? "http://localhost:8081";
@@ -113,8 +114,11 @@ const navItems: {
 
 function MiniSparkline({ color = "#34d399" }: { color?: string }) {
   return (
-    <svg viewBox="0 0 80 24" className="h-6 w-20 overflow-visible opacity-80">
-      <path
+    <svg viewBox="0 0 80 24" className="h-6 w-20 overflow-visible opacity-90">
+      <motion.path
+        initial={{ pathLength: 0, opacity: 0.3 }}
+        animate={{ pathLength: 1, opacity: 1 }}
+        transition={{ duration: 1.1, ease: "easeOut" }}
         d="M2 18 L14 14 L26 16 L38 8 L50 11 L64 4 L78 6"
         fill="none"
         stroke={color}
@@ -132,9 +136,9 @@ function RingGauge({ percent, color = "#22d3ee" }: { percent: number; color?: st
   const c = 2 * Math.PI * r;
   const offset = c - (clamped / 100) * c;
   return (
-    <svg viewBox="0 0 40 40" className="h-10 w-10 -rotate-90">
+    <svg viewBox="0 0 40 40" className="h-11 w-11 -rotate-90">
       <circle cx="20" cy="20" r={r} fill="none" stroke="rgba(255,255,255,0.08)" strokeWidth="4" />
-      <circle
+      <motion.circle
         cx="20"
         cy="20"
         r={r}
@@ -142,7 +146,9 @@ function RingGauge({ percent, color = "#22d3ee" }: { percent: number; color?: st
         stroke={color}
         strokeWidth="4"
         strokeDasharray={c}
-        strokeDashoffset={offset}
+        initial={{ strokeDashoffset: c }}
+        animate={{ strokeDashoffset: offset }}
+        transition={{ type: "spring", stiffness: 120, damping: 20 }}
         strokeLinecap="round"
       />
     </svg>
@@ -756,19 +762,21 @@ export default function DashboardPage() {
           </AnimatePresence>
 
           {/* TAB 1: OVERVIEW */}
+          <AnimatePresence mode="wait">
           {activeTab === "overview" && (
             <motion.div
               key="overview"
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.35 }}
+              initial={{ opacity: 0, y: 14, filter: "blur(6px)" }}
+              animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+              exit={{ opacity: 0, y: -10, filter: "blur(6px)" }}
+              transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
               className="space-y-6"
             >
-              {/* Premium KPI Bento Grid */}
+              {/* Premium KPI Bento Grid with Cursor Spotlight & Rolling Counters */}
               <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 {/* Requests Card */}
-                <motion.div
-                  whileHover={{ y: -3 }}
+                <SpotlightCard
+                  spotlightColor="rgba(52, 211, 153, 0.16)"
                   className="rounded-2xl border border-white/10 bg-gradient-to-b from-white/[0.04] to-[#090d16] p-5 transition hover:border-emerald-400/40"
                 >
                   <div className="flex items-center justify-between">
@@ -782,7 +790,7 @@ export default function DashboardPage() {
                   <div className="mt-3 flex items-end justify-between">
                     <div>
                       <div className="font-mono text-3xl font-bold text-white">
-                        {overview.total_requests.toLocaleString()}
+                        <AnimatedNumber value={overview.total_requests} />
                       </div>
                       <div className="mt-1 text-[11px] text-slate-500">
                         Window: last {timeRange}
@@ -790,11 +798,11 @@ export default function DashboardPage() {
                     </div>
                     <MiniSparkline color="#34d399" />
                   </div>
-                </motion.div>
+                </SpotlightCard>
 
                 {/* Total Cost Card */}
-                <motion.div
-                  whileHover={{ y: -3 }}
+                <SpotlightCard
+                  spotlightColor="rgba(34, 211, 238, 0.16)"
                   className="rounded-2xl border border-white/10 bg-gradient-to-b from-white/[0.04] to-[#090d16] p-5 transition hover:border-cyan-400/40"
                 >
                   <div className="flex items-center justify-between">
@@ -808,19 +816,28 @@ export default function DashboardPage() {
                   <div className="mt-3 flex items-end justify-between">
                     <div>
                       <div className="font-mono text-3xl font-bold text-white">
-                        ${overview.total_cost_usd.toFixed(4)}
+                        <AnimatedNumber
+                          value={overview.total_cost_usd}
+                          decimals={4}
+                          prefix="$"
+                        />
                       </div>
                       <div className="mt-1 text-[11px] text-slate-500">
-                        Error rate: {(overview.error_rate * 100).toFixed(2)}%
+                        Error rate:{" "}
+                        <AnimatedNumber
+                          value={overview.error_rate * 100}
+                          decimals={2}
+                          suffix="%"
+                        />
                       </div>
                     </div>
                     <MiniSparkline color="#22d3ee" />
                   </div>
-                </motion.div>
+                </SpotlightCard>
 
                 {/* Cache Hit Rate Ring Card */}
-                <motion.div
-                  whileHover={{ y: -3 }}
+                <SpotlightCard
+                  spotlightColor="rgba(52, 211, 153, 0.16)"
                   className="rounded-2xl border border-white/10 bg-gradient-to-b from-white/[0.04] to-[#090d16] p-5 transition hover:border-emerald-400/40"
                 >
                   <div className="flex items-center justify-between">
@@ -834,7 +851,11 @@ export default function DashboardPage() {
                   <div className="mt-3 flex items-center justify-between">
                     <div>
                       <div className="font-mono text-3xl font-bold text-white">
-                        {(overview.cache_hit_rate * 100).toFixed(1)}%
+                        <AnimatedNumber
+                          value={overview.cache_hit_rate * 100}
+                          decimals={1}
+                          suffix="%"
+                        />
                       </div>
                       <div className="mt-1 text-[11px] text-slate-500">
                         $0 provider cost on hits
@@ -845,11 +866,11 @@ export default function DashboardPage() {
                       color="#34d399"
                     />
                   </div>
-                </motion.div>
+                </SpotlightCard>
 
                 {/* Latency Percentiles Card */}
-                <motion.div
-                  whileHover={{ y: -3 }}
+                <SpotlightCard
+                  spotlightColor="rgba(251, 191, 36, 0.14)"
                   className="rounded-2xl border border-white/10 bg-gradient-to-b from-white/[0.04] to-[#090d16] p-5 transition hover:border-amber-400/40"
                 >
                   <div className="flex items-center justify-between">
@@ -869,25 +890,31 @@ export default function DashboardPage() {
                       <div key={row.label} className="flex items-center gap-2">
                         <span className="w-7 text-slate-400">{row.label}</span>
                         <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-white/10">
-                          <div
-                            style={{
+                          <motion.div
+                            initial={{ width: 0 }}
+                            animate={{
                               width: `${Math.min((row.val / maxLatency) * 100, 100)}%`,
                             }}
+                            transition={{ type: "spring", stiffness: 120, damping: 20 }}
                             className={`h-full rounded-full ${row.color}`}
                           />
                         </div>
                         <span className="w-14 text-right text-white">
-                          {Math.round(row.val)}ms
+                          <AnimatedNumber value={row.val} suffix="ms" />
                         </span>
                       </div>
                     ))}
                   </div>
-                </motion.div>
+                </SpotlightCard>
               </div>
 
               {/* Timeseries + Provider Health */}
               <div className="grid gap-6 xl:grid-cols-12">
-                <div className="rounded-2xl border border-white/10 bg-[#090d16]/90 p-6 xl:col-span-8">
+                <SpotlightCard
+                  hoverLift={false}
+                  spotlightColor="rgba(34, 211, 238, 0.08)"
+                  className="rounded-2xl border border-white/10 bg-[#090d16]/90 p-6 xl:col-span-8"
+                >
                   <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h2 className="text-base font-semibold text-white">
@@ -910,22 +937,33 @@ export default function DashboardPage() {
                           key={m.id}
                           type="button"
                           onClick={() => setMetric(m.id)}
-                          className={`rounded-lg px-3 py-1 font-mono text-[11px] transition ${
+                          className={`relative rounded-lg px-3 py-1 font-mono text-[11px] transition ${
                             metric === m.id
-                              ? "bg-emerald-500/20 font-semibold text-emerald-300"
+                              ? "font-semibold text-emerald-300"
                               : "text-slate-400 hover:text-white"
                           }`}
                         >
-                          {m.label}
+                          {metric === m.id && (
+                            <motion.span
+                              layoutId="activeMetricPill"
+                              transition={{ type: "spring", stiffness: 420, damping: 32 }}
+                              className="absolute inset-0 rounded-lg bg-emerald-500/20"
+                            />
+                          )}
+                          <span className="relative z-10">{m.label}</span>
                         </button>
                       ))}
                     </div>
                   </div>
                   <TimeseriesChart data={timeseries} metric={metric} />
-                </div>
+                </SpotlightCard>
 
                 {/* Provider Health & Key Summary */}
-                <div className="flex flex-col justify-between rounded-2xl border border-white/10 bg-[#090d16]/90 p-6 xl:col-span-4">
+                <SpotlightCard
+                  hoverLift={false}
+                  spotlightColor="rgba(52, 211, 153, 0.1)"
+                  className="flex flex-col justify-between rounded-2xl border border-white/10 bg-[#090d16]/90 p-6 xl:col-span-4"
+                >
                   <div>
                     <div className="flex items-center justify-between">
                       <h2 className="text-base font-semibold text-white">
@@ -945,21 +983,30 @@ export default function DashboardPage() {
                           Gateway health unavailable.
                         </div>
                       ) : (
-                        Object.entries(health.providers).map(([name, st]) => {
+                        Object.entries(health.providers).map(([name, st], idx) => {
                           const isUp = st === "up";
                           return (
-                            <div
+                            <motion.div
                               key={name}
-                              className="flex items-center justify-between rounded-xl border border-white/10 bg-[#05080f] px-4 py-3"
+                              initial={{ opacity: 0, x: 12 }}
+                              animate={{ opacity: 1, x: 0 }}
+                              transition={{ delay: idx * 0.08 }}
+                              whileHover={{ x: 3 }}
+                              className="flex items-center justify-between rounded-xl border border-white/10 bg-[#05080f] px-4 py-3 transition hover:border-white/20"
                             >
                               <div className="flex items-center gap-3">
-                                <span
-                                  className={`h-2.5 w-2.5 rounded-full ${
-                                    isUp
-                                      ? "bg-emerald-400 shadow-[0_0_10px_#34d399]"
-                                      : "bg-rose-400/80"
-                                  }`}
-                                />
+                                <span className="relative flex h-2.5 w-2.5">
+                                  {isUp && (
+                                    <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                                  )}
+                                  <span
+                                    className={`relative inline-flex h-2.5 w-2.5 rounded-full ${
+                                      isUp
+                                        ? "bg-emerald-400 shadow-[0_0_10px_#34d399]"
+                                        : "bg-rose-400/80"
+                                    }`}
+                                  />
+                                </span>
                                 <span className="font-mono text-sm font-medium capitalize text-white">
                                   {name}
                                 </span>
@@ -973,7 +1020,7 @@ export default function DashboardPage() {
                               >
                                 {st}
                               </span>
-                            </div>
+                            </motion.div>
                           );
                         })
                       )}
@@ -987,7 +1034,9 @@ export default function DashboardPage() {
                         Active Mode 1 Keys
                       </div>
                       <div className="mt-1 font-mono text-2xl font-bold text-white">
-                        {keys.filter((k) => !k.revoked_at).length}
+                        <AnimatedNumber
+                          value={keys.filter((k) => !k.revoked_at).length}
+                        />
                       </div>
                     </div>
                     <button
@@ -998,7 +1047,7 @@ export default function DashboardPage() {
                       Manage →
                     </button>
                   </div>
-                </div>
+                </SpotlightCard>
               </div>
             </motion.div>
           )}
@@ -1007,9 +1056,10 @@ export default function DashboardPage() {
           {activeTab === "models" && (
             <motion.div
               key="models"
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.35 }}
+              initial={{ opacity: 0, y: 14, filter: "blur(6px)" }}
+              animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+              exit={{ opacity: 0, y: -10, filter: "blur(6px)" }}
+              transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
               className="space-y-6"
             >
               <div className="rounded-2xl border border-white/10 bg-[#090d16]/90 p-6">
@@ -1465,6 +1515,7 @@ export default function DashboardPage() {
               </div>
             </motion.div>
           )}
+          </AnimatePresence>
         </main>
       </div>
 
