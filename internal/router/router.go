@@ -83,12 +83,12 @@ func New(providersMap map[string]providers.Provider, cfg ...ResilienceConfig) *R
 			},
 			"fast": {
 				{Provider: "openai", Model: "gpt-4o-mini"},
-				{Provider: "gemini", Model: "gemini-2.5-flash"},
+				{Provider: "gemini", Model: "gemini-3.5-flash-lite"},
 				{Provider: "ollama", Model: "llama3.2"},
 			},
 			"cheap": {
 				{Provider: "ollama", Model: "llama3.2"},
-				{Provider: "gemini", Model: "gemini-2.5-flash"},
+				{Provider: "gemini", Model: "gemini-3.5-flash-lite"},
 				{Provider: "openai", Model: "gpt-4o-mini"},
 			},
 		},

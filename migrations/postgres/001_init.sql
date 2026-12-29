@@ -66,7 +66,7 @@ INSERT INTO models (provider, model_name, alias, input_price_per_1k, output_pric
 VALUES
     ('openai', 'gpt-4o', 'smart', 0.0025, 0.0100, TRUE),
     ('openai', 'gpt-4o-mini', 'fast', 0.00015, 0.0006, TRUE),
-    ('gemini', 'gemini-2.5-flash', 'fast', 0.00015, 0.0006, TRUE),
+    ('gemini', 'gemini-3.5-flash-lite', 'fast', 0.00010, 0.0004, TRUE),
     ('gemini', 'gemini-2.5-pro', 'smart', 0.00125, 0.0100, TRUE),
     ('ollama', 'llama3.2', 'cheap', 0.0, 0.0, TRUE)
 ON CONFLICT (model_name) DO NOTHING;

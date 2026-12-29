@@ -24,11 +24,12 @@ type Calculator struct {
 func NewCalculator() *Calculator {
 	return &Calculator{
 		prices: map[string]ModelPrice{
-			"gpt-4o":           {InputPer1K: 0.0025, OutputPer1K: 0.0100},
-			"gpt-4o-mini":      {InputPer1K: 0.00015, OutputPer1K: 0.0006},
-			"gemini-2.5-flash": {InputPer1K: 0.00015, OutputPer1K: 0.0006},
-			"gemini-2.5-pro":   {InputPer1K: 0.00125, OutputPer1K: 0.0100},
-			"llama3.2":         {InputPer1K: 0.0, OutputPer1K: 0.0},
+			"gpt-4o":                {InputPer1K: 0.0025, OutputPer1K: 0.0100},
+			"gpt-4o-mini":           {InputPer1K: 0.00015, OutputPer1K: 0.0006},
+			"gemini-3.5-flash-lite": {InputPer1K: 0.00010, OutputPer1K: 0.0004},
+			"gemini-2.5-flash":      {InputPer1K: 0.00015, OutputPer1K: 0.0006},
+			"gemini-2.5-pro":        {InputPer1K: 0.00125, OutputPer1K: 0.0100},
+			"llama3.2":              {InputPer1K: 0.0, OutputPer1K: 0.0},
 		},
 	}
 }

@@ -176,7 +176,7 @@ func (h *Handler) handleModels(w http.ResponseWriter, r *http.Request) {
 		{"id": "cheap", "object": "model", "owned_by": "modelgate"},
 		{"id": "gpt-4o", "object": "model", "owned_by": "openai"},
 		{"id": "gpt-4o-mini", "object": "model", "owned_by": "openai"},
-		{"id": "gemini-2.5-flash", "object": "model", "owned_by": "gemini"},
+		{"id": "gemini-3.5-flash-lite", "object": "model", "owned_by": "gemini"},
 		{"id": "gemini-2.5-pro", "object": "model", "owned_by": "gemini"},
 		{"id": "llama3.2", "object": "model", "owned_by": "ollama"},
 	}
