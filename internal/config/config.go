@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bufio"
 	"os"
 	"strings"
 )
@@ -29,8 +30,10 @@ type Config struct {
 	GeminiAPIKey       string
 }
 
-// Load reads configuration from environment variables with sensible local defaults.
+// Load reads configuration from .env (if present) and environment variables with sensible local defaults.
 func Load() Config {
+	loadDotEnv(".env")
+
 	var brokers []string
 	if raw := strings.TrimSpace(os.Getenv("KAFKA_BROKERS")); raw != "" {
 		for _, b := range strings.Split(raw, ",") {
@@ -69,4 +72,29 @@ func getEnv(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func loadDotEnv(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.Trim(strings.TrimSpace(v), `"'`)
+		if k != "" && os.Getenv(k) == "" {
+			_ = os.Setenv(k, v)
+		}
+	}
 }
