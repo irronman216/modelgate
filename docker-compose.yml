@@ -10,6 +10,7 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./migrations/postgres:/docker-entrypoint-initdb.d
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-modelgate} -d ${POSTGRES_DB:-modelgate}"]
       interval: 5s
@@ -71,8 +72,112 @@ services:
       timeout: 5s
       retries: 5
 
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: modelgate-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: modelgate-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+    ports:
+      - "3002:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+  gateway:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: deploy/docker/go.Dockerfile
+      args:
+        SERVICE: gateway
+    container_name: modelgate-gateway
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://${POSTGRES_USER:-modelgate}:${POSTGRES_PASSWORD:-modelgate_dev_password}@postgres:5432/${POSTGRES_DB:-modelgate}?sslmode=disable
+      REDIS_ADDR: redis:6379
+      KAFKA_BROKERS: redpanda:9092
+      KAFKA_TOPIC: llm.requests
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  ingestor:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: deploy/docker/go.Dockerfile
+      args:
+        SERVICE: ingestor
+    container_name: modelgate-ingestor
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+      KAFKA_TOPIC: llm.requests
+      KAFKA_DLQ_TOPIC: llm.requests.dlq
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-modelgate}
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+
+  admin:
+    profiles: ["full"]
+    build:
+      context: .
+      dockerfile: deploy/docker/go.Dockerfile
+      args:
+        SERVICE: admin
+    container_name: modelgate-admin
+    environment:
+      ADMIN_PORT: "8081"
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@modelgate.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin123}
+      ADMIN_JWT_SECRET: ${ADMIN_JWT_SECRET:-modelgate-dev-jwt-secret-change-me}
+      GATEWAY_URL: http://gateway:8080
+      DATABASE_URL: postgres://${POSTGRES_USER:-modelgate}:${POSTGRES_PASSWORD:-modelgate_dev_password}@postgres:5432/${POSTGRES_DB:-modelgate}?sslmode=disable
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-modelgate}
+    ports:
+      - "8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+  web:
+    profiles: ["full"]
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    container_name: modelgate-web
+    ports:
+      - "3000:3000"
+    depends_on:
+      - admin
+      - gateway
+
 volumes:
   postgres_data:
   redis_data:
   redpanda_data:
   clickhouse_data:
+  grafana_data:

@@ -1,0 +1,21 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-ingestor
+spec:
+  replicas: {{ .Values.ingestor.replicas }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-ingestor
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-ingestor
+    spec:
+      containers:
+        - name: ingestor
+          image: "{{ .Values.image.repository }}-ingestor:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          envFrom:
+            - configMapRef:
+                name: {{ .Release.Name }}-config

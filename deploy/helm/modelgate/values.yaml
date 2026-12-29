@@ -1,0 +1,29 @@
+image:
+  repository: ghcr.io/irronman216/modelgate
+  tag: latest
+  pullPolicy: IfNotPresent
+
+gateway:
+  replicas: 2
+  port: 8080
+
+admin:
+  replicas: 1
+  port: 8081
+
+ingestor:
+  replicas: 1
+
+web:
+  replicas: 1
+  port: 3000
+
+config:
+  logLevel: info
+  ollamaBaseUrl: http://ollama:11434
+  redisAddr: redis:6379
+  kafkaBrokers: redpanda:9092
+  kafkaTopic: llm.requests
+  kafkaDlqTopic: llm.requests.dlq
+  clickhouseUrl: http://clickhouse:8123
+  clickhouseDb: modelgate
