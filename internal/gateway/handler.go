@@ -38,6 +38,8 @@ type Options struct {
 	Router        *router.Router
 	Publisher     events.Publisher
 	Metrics       *telemetry.Metrics
+	Alerts        events.AlertNotifier
+	RedactPII     bool
 }
 
 // Handler serves the OpenAI-compatible ModelGate HTTP API.
@@ -52,6 +54,8 @@ type Handler struct {
 	pricing       *pricing.Calculator
 	publisher     events.Publisher
 	metrics       *telemetry.Metrics
+	alerts        events.AlertNotifier
+	redactPII     bool
 	logger        *slog.Logger
 }
 
@@ -84,6 +88,8 @@ func NewHandler(providersMap map[string]providers.Provider, opts Options, logger
 		pricing:       calc,
 		publisher:     pub,
 		metrics:       met,
+		alerts:        opts.Alerts,
+		redactPII:     opts.RedactPII,
 		logger:        logger,
 	}
 }
@@ -295,6 +301,7 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 			h.logger.Error("budget_check_failed", "error", err)
 		} else if !bStatus.Allowed {
 			writeError(w, http.StatusPaymentRequired, "budget_exceeded", "Daily or monthly budget cap reached")
+			h.notifyAlert("budget_exceeded", fmt.Sprintf("Key %s reached budget cap", key.Name))
 			h.publishEvent(events.RequestEvent{
 				RequestID:   reqID,
 				Timestamp:   events.FormatTimestamp(started),
@@ -378,6 +385,8 @@ func (h *Handler) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	res, err := h.router.ExecuteChat(r.Context(), &req)
 	if err != nil {
 		h.logger.Error("provider_chat_failed", "model", req.Model, "error", err)
+		h.metrics.ProviderErrors.Add(1)
+		h.notifyAlert("provider_error", fmt.Sprintf("Model %s failed: %v", req.Model, err))
 		writeError(w, http.StatusBadGateway, "provider_error", err.Error())
 		h.publishEvent(events.RequestEvent{
 			RequestID:   reqID,
@@ -559,9 +568,24 @@ func (h *Handler) handleStream(w http.ResponseWriter, r *http.Request, req *prov
 }
 
 func (h *Handler) publishEvent(ev events.RequestEvent) {
+	if h.redactPII {
+		ev.Prompt = telemetry.RedactPII(ev.Prompt)
+		ev.Response = telemetry.RedactPII(ev.Response)
+	}
 	if h.publisher != nil {
 		h.publisher.Publish(ev)
 	}
+}
+
+func (h *Handler) notifyAlert(alertType, message string) {
+	if h.alerts == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		h.alerts.Notify(ctx, alertType, message)
+	}()
 }
 
 func lastUserPrompt(msgs []providers.Message) string {

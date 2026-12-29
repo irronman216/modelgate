@@ -21,6 +21,8 @@ type Config struct {
 	KafkaDLQTopic      string
 	ClickHouseURL      string
 	ClickHouseDB       string
+	RedactPII          bool
+	AlertWebhookURL    string
 	OllamaBaseURL      string
 	OllamaDefaultModel string
 	OpenAIAPIKey       string
@@ -53,6 +55,8 @@ func Load() Config {
 		KafkaDLQTopic:      getEnv("KAFKA_DLQ_TOPIC", "llm.requests.dlq"),
 		ClickHouseURL:      strings.TrimRight(getEnv("CLICKHOUSE_URL", "http://localhost:8123"), "/"),
 		ClickHouseDB:       getEnv("CLICKHOUSE_DB", "modelgate"),
+		RedactPII:          strings.EqualFold(getEnv("REDACT_PII", "false"), "true"),
+		AlertWebhookURL:    getEnv("ALERT_WEBHOOK_URL", ""),
 		OllamaBaseURL:      strings.TrimRight(getEnv("OLLAMA_BASE_URL", "http://localhost:11434"), "/"),
 		OllamaDefaultModel: getEnv("OLLAMA_DEFAULT_MODEL", "llama3.2"),
 		OpenAIAPIKey:       getEnv("OPENAI_API_KEY", ""),

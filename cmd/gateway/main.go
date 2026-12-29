@@ -104,6 +104,12 @@ func main() {
 		logger.Info("kafka_publisher_enabled", "brokers", cfg.KafkaBrokers, "topic", cfg.KafkaTopic)
 	}
 
+	var alerts events.AlertNotifier
+	if cfg.AlertWebhookURL != "" {
+		alerts = events.NewWebhookNotifier(cfg.AlertWebhookURL, time.Minute)
+		logger.Info("webhook_alerts_enabled")
+	}
+
 	rtr := router.New(providersMap)
 	handler := gateway.NewHandler(providersMap, gateway.Options{
 		AuthStore:     authStore,
@@ -115,6 +121,8 @@ func main() {
 		Router:        rtr,
 		Publisher:     pub,
 		Metrics:       telemetry.NewMetrics(),
+		Alerts:        alerts,
+		RedactPII:     cfg.RedactPII,
 	}, logger)
 
 	srv := &http.Server{
